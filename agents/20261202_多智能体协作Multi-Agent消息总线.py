@@ -3,104 +3,95 @@
 Auto-generated module skeleton.
 """
 
-"""多智能体协作消息总线 (Multi-Agent Message Bus), 2026-12-02."""
-
+"""多智能体协作消息总线 (Multi-Agent Message Bus) — 2026-12-02."""
 from __future__ import annotations
 
 import queue
 import threading
-import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 
 @dataclass
 class Message:
-    """总线中传递的消息单元。"""
-
+    """智能体之间传递的消息。"""
     sender: str
     topic: str
-    payload: str
-    ts: float = field(default_factory=time.time)
-
-
-Handler = Callable[[Message], None]
+    payload: object
+    seq: int = 0
 
 
 class MessageBus:
-    """线程安全的多智能体消息总线，支持订阅/发布与请求-响应。"""
+    """线程安全的多智能体消息总线，支持主题订阅与广播。"""
 
     def __init__(self) -> None:
-        self._subs: Dict[str, List[Handler]] = {}
         self._lock = threading.RLock()
+        self._handlers: Dict[str, List[Callable[[Message], None]]] = {}
         self._history: List[Message] = []
+        self._seq = 0
 
-    def subscribe(self, topic: str, handler: Handler) -> None:
-        """注册某主题的处理回调。"""
+    def subscribe(self, topic: str, handler: Callable[[Message], None]) -> None:
+        """订阅指定主题，支持通配符 '*' 接收所有消息。"""
         with self._lock:
-            self._subs.setdefault(topic, []).append(handler)
+            self._handlers.setdefault(topic, []).append(handler)
 
-    def publish(self, msg: Message) -> int:
-        """发布消息，返回分发给的订阅者数量。"""
+    def publish(self, sender: str, topic: str, payload: object) -> Message:
+        """发布消息并同步分发给所有订阅者（含通配符订阅者）。"""
         with self._lock:
+            self._seq += 1
+            msg = Message(sender=sender, topic=topic, payload=payload, seq=self._seq)
             self._history.append(msg)
-            handlers = list(self._subs.get(msg.topic, []))
-        for h in handlers:
-            h(msg)
-        return len(handlers)
-
-    def send(self, sender: str, topic: str, payload: str) -> int:
-        """便捷发布接口。"""
-        return self.publish(Message(sender=sender, topic=topic, payload=payload))
+            targets = list(self._handlers.get(topic, [])) + list(self._handlers.get("*", []))
+        for handler in targets:
+            try:
+                handler(msg)
+            except Exception as exc:  # 单个处理器失败不影响其他处理器
+                print(f"[bus] handler error for {topic}: {exc}")
+        return msg
 
     def history(self, topic: Optional[str] = None) -> List[Message]:
-        """返回历史消息，可按主题过滤。"""
+        """返回消息历史，可按主题过滤。"""
         with self._lock:
-            return [m for m in self._history if topic is None or m.topic == topic]
+            if topic is None:
+                return list(self._history)
+            return [m for m in self._history if m.topic == topic]
 
 
 class Agent:
-    """运行在独立线程中的智能体，从其收件箱消费消息并回复。"""
+    """示例智能体：拥有独立的收件队列并能向总线广播。"""
 
     def __init__(self, name: str, bus: MessageBus) -> None:
         self.name = name
         self.bus = bus
         self.inbox: "queue.Queue[Message]" = queue.Queue()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        bus.subscribe("*", self._receive)
 
-    def start(self, topic: str) -> None:
-        """订阅主题并启动消费线程。"""
-        self.bus.subscribe(topic, self.inbox.put)
-        self._thread.start()
+    def _receive(self, msg: Message) -> None:
+        if msg.sender != self.name:
+            self.inbox.put(msg)
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                msg = self.inbox.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            print(f"[{self.name}] 收到 {msg.sender}: {msg.payload}")
-            if msg.topic == "task" and msg.sender != self.name:
-                self.bus.send(self.name, "result", f"{self.name} 完成 {msg.payload}")
+    def send(self, topic: str, payload: object) -> None:
+        """向总线发送消息。"""
+        self.bus.publish(self.name, topic, payload)
 
-    def stop(self) -> None:
-        """停止消费线程。"""
-        self._stop.set()
-        self._thread.join(timeout=1.0)
+    def drain(self) -> List[Message]:
+        """取出并返回当前收件箱中的所有消息。"""
+        items: List[Message] = []
+        while not self.inbox.empty():
+            items.append(self.inbox.get_nowait())
+        return items
 
 
 if __name__ == "__main__":
     bus = MessageBus()
     planner = Agent("planner", bus)
     worker = Agent("worker", bus)
-    worker.start("task")
-    planner.start("result")
 
-    n = bus.send("planner", "task", "解析数据")
-    print(f"任务分发给 {n} 个订阅者")
-    time.sleep(0.3)
-    print("历史结果:", [m.payload for m in bus.history("result")])
+    worker.send("task.done", {"task": "build", "status": "ok"})
+    planner.send("plan.created", ["step1", "step2"])
 
-    planner.stop()
-    worker.stop()
+    for msg in planner.drain():
+        print(f"{planner.name} <- {msg.sender}: {msg.topic} {msg.payload}")
+    for msg in worker.drain():
+        print(f"{worker.name} <- {msg.sender}: {msg.topic} {msg.payload}")
+    print("history:", [(m.seq, m.topic) for m in bus.history()])
