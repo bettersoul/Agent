@@ -3,93 +3,91 @@ RAG 检索增强的 Agent 知识检索器
 Auto-generated module skeleton.
 """
 
-"""RAG 检索增强的 Agent 知识检索器 (2026-12-03)."""
+"""RAG 检索增强的 Agent 知识检索器（2026-12-03）。"""
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Sequence, Tuple
-
-Embedder = Callable[[str], List[float]]
+from typing import Callable, Iterable, Sequence
 
 
-def _default_embedder(text: str) -> List[float]:
-    """占位向量化函数：字符哈希构造 16 维向量。"""
-    vec = [0.0] * 16
-    for ch in text:
-        vec[ord(ch) % 16] += 1.0
+def embed(text: str) -> list[float]:
+    """占位 embedding 函数：按字符哈希生成稀疏向量。"""
+    vec = [0.0] * 32
+    for ch in text.lower():
+        vec[ord(ch) % 32] += 1.0
     norm = math.sqrt(sum(v * v for v in vec)) or 1.0
     return [v / norm for v in vec]
+
+
+def llm_generate(prompt: str) -> str:
+    """占位 LLM 调用。"""
+    return f"[LLM] 基于以下上下文回答：{prompt[:80]}..."
+
+
+@dataclass
+class Document:
+    """知识文档片段。"""
+    doc_id: str
+    content: str
+    metadata: dict[str, str] = field(default_factory=dict)
+    vector: list[float] = field(default_factory=list)
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
-@dataclass
-class Document:
-    """知识库文档切片。"""
+class RAGRetriever:
+    """检索增强生成器：索引文档、召回相关片段并生成答案。"""
 
-    doc_id: str
-    text: str
-    vector: List[float] = field(default_factory=list)
+    def __init__(self, embed_fn: Callable[[str], list[float]] = embed) -> None:
+        self._docs: list[Document] = []
+        self._embed = embed_fn
 
-
-class RAGKnowledgeRetriever:
-    """RAG 检索器：向量召回 + 关键词重排 + 上下文拼接，供 Agent 调用。"""
-
-    def __init__(self, embedder: Embedder | None = None, top_k: int = 3) -> None:
-        self.embedder = embedder or _default_embedder
-        self.top_k = top_k
-        self._docs: Dict[str, Document] = {}
-
-    def add_documents(self, items: Sequence[Tuple[str, str]]) -> int:
-        """写入 (doc_id, text) 列表，返回新增数量。"""
-        added = 0
-        for doc_id, text in items:
-            if doc_id in self._docs:
-                continue
-            self._docs[doc_id] = Document(doc_id, text, self.embedder(text))
-            added += 1
-        return added
-
-    def _score(self, query: str, qvec: List[float], doc: Document) -> float:
-        """向量相似度为主，关键词命中做小幅加权。"""
-        vec_score = _cosine(qvec, doc.vector)
-        terms = [t for t in query.split() if t]
-        hits = sum(1 for t in terms if t in doc.text)
-        keyword_score = hits / len(terms) if terms else 0.0
-        return 0.7 * vec_score + 0.3 * keyword_score
-
-    def retrieve(self, query: str, top_k: int | None = None) -> List[Document]:
-        """检索与 query 最相关的文档，按得分降序返回。"""
-        if not self._docs:
-            return []
-        k = top_k or self.top_k
-        qvec = self.embedder(query)
-        ranked = sorted(
-            self._docs.values(),
-            key=lambda d: self._score(query, qvec, d),
-            reverse=True,
+    def add(self, doc_id: str, content: str, metadata: dict[str, str] | None = None) -> None:
+        """添加文档并计算向量。"""
+        self._docs.append(
+            Document(doc_id, content, metadata or {}, self._embed(content))
         )
-        return ranked[:k]
 
-    def build_context(self, query: str, top_k: int | None = None) -> str:
-        """召回文档并拼接为可注入 LLM 的上下文文本。"""
-        docs = self.retrieve(query, top_k)
-        if not docs:
-            return ""
-        blocks = [f"[{d.doc_id}] {d.text}" for d in docs]
-        return "\n".join(blocks)
+    def add_many(self, items: Iterable[tuple[str, str]]) -> None:
+        """批量添加 (doc_id, content)。"""
+        for doc_id, content in items:
+            self.add(doc_id, content)
+
+    def retrieve(self, query: str, top_k: int = 3) -> list[Document]:
+        """按余弦相似度召回 top_k 文档。"""
+        qv = self._embed(query)
+        scored = sorted(
+            self._docs, key=lambda d: _cosine(qv, d.vector), reverse=True
+        )
+        return scored[: max(1, top_k)]
+
+    def _filter(self, docs: Sequence[Document], keywords: Sequence[str]) -> list[Document]:
+        """关键词粗过滤，降低无关召回。"""
+        if not keywords:
+            return list(docs)
+        pattern = re.compile("|".join(re.escape(k) for k in keywords), re.I)
+        return [d for d in docs if pattern.search(d.content)]
+
+    def answer(self, query: str, top_k: int = 3, keywords: Sequence[str] = ()) -> str:
+        """检索并拼接上下文后调用 LLM 生成答案。"""
+        hits = self._filter(self.retrieve(query, top_k), keywords)
+        if not hits:
+            return "[无相关知识]"
+        context = "\n".join(f"- {d.content}" for d in hits)
+        return llm_generate(f"问题：{query}\n上下文：\n{context}")
 
 
 if __name__ == '__main__':
-    kb = [
-        ("d1", "RAG 通过向量检索为大模型补充外部知识"),
-        ("d2", "Agent 使用工具调用完成多步任务规划"),
-        ("d3", "向量数据库支持近似最近邻检索加速召回"),
-    ]
-    retriever = RAGKnowledgeRetriever(top_k=2)
-    print("新增文档:", retriever.add_documents(kb))
-    print("--- 上下文 ---")
-    print(retriever.build_context("向量 检索 知识"))
+    rag = RAGRetriever()
+    rag.add_many([
+        ("d1", "Agent 通过工具调用完成任务规划。"),
+        ("d2", "RAG 使用向量检索增强模型上下文。"),
+        ("d3", "Python 标准库提供 math 与 re 模块。"),
+    ])
+    query = "RAG 如何增强上下文"
+    print("召回：", [d.doc_id for d in rag.retrieve(query, 2)])
+    print("答案：", rag.answer(query, 2, keywords=["检索", "RAG"]))
