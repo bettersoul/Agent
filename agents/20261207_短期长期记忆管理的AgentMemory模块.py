@@ -3,96 +3,87 @@
 Auto-generated module skeleton.
 """
 
-"""Agent Memory 模块：短期/长期记忆管理。
+"""Agent 短期/长期记忆管理模块 (2026-12-07)。"""
 
-短期记忆基于固定容量的滑动窗口，长期记忆基于关键词索引 + 重要性打分。
-日期标记: 2026-12-07
-"""
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 
 
 @dataclass
 class MemoryItem:
-    """单条记忆。"""
+    """单条记忆条目。importance 决定晋升长期记忆的优先级。"""
     content: str
     importance: float = 0.5
-    created_at: float = field(default_factory=time.time)
-
-    def score(self, query: str) -> float:
-        """结合关键词命中与重要性/时效给出召回分。"""
-        hit = 1.0 if query and query in self.content else 0.0
-        recency = 1.0 / (1.0 + (time.time() - self.created_at) / 3600.0)
-        return hit * 2.0 + self.importance + recency * 0.5
+    created: float = field(default_factory=time.time)
+    hits: int = 0
 
 
 class AgentMemory:
-    """管理一个 Agent 的短期与长期记忆。
+    """双系统记忆管理器：短期滑动窗口 + 长期重要性存储。
 
-    短期记忆保存最近的交互（容量有限，超出后最旧项被"巩固"进长期记忆）。
-    长期记忆以简单倒排式关键词表存储，支持按查询召回 top-k。
+    - 短期记忆：容量受限的 FIFO 窗口，模拟当前上下文。
+    - 长期记忆：按重要性保留，短期溢出或检索时热点晋升。
+    - 检索：关键词命中 + 新旧加权，返回最相关记忆。
     """
 
-    def __init__(self, short_term_capacity: int = 8,
-                 importance_fn: Optional[Callable[[str], float]] = None) -> None:
-        self.capacity = short_term_capacity
-        self.importance_fn = importance_fn or (lambda text: min(1.0, len(text) / 100.0))
-        self._short: List[MemoryItem] = []
-        self._long: List[MemoryItem] = []
-        self._index: Dict[str, List[MemoryItem]] = {}
+    def __init__(self, short_limit: int = 5, long_limit: int = 50) -> None:
+        self.short_limit = short_limit
+        self.long_limit = long_limit
+        self.short_term: List[MemoryItem] = []
+        self.long_term: List[MemoryItem] = []
 
-    # ---------- 写入 ----------
-    def remember(self, content: str, importance: Optional[float] = None) -> None:
-        """写入短期记忆；超容量时把最旧一条巩固进长期记忆。"""
-        item = MemoryItem(content, importance if importance is not None
-                          else self.importance_fn(content))
-        self._short.append(item)
-        while len(self._short) > self.capacity:
-            self._consolidate(self._short.pop(0))
+    def add(self, content: str, importance: float = 0.5) -> None:
+        """写入短期记忆，溢出时按重要性决定是否晋升长期。"""
+        item = MemoryItem(content, max(0.0, min(1.0, importance)))
+        self.short_term.append(item)
+        if len(self.short_term) > self.short_limit:
+            oldest = self.short_term.pop(0)
+            if oldest.importance >= 0.6:
+                self._promote(oldest)
 
-    def _consolidate(self, item: MemoryItem) -> None:
-        """把一条记忆写入长期记忆并建立关键词索引。"""
-        self._long.append(item)
-        for kw in set(item.content.split()):
-            self._index.setdefault(kw, []).append(item)
+    def _promote(self, item: MemoryItem) -> None:
+        """将条目写入长期记忆，超限时淘汰最低重要性条目。"""
+        self.long_term.append(item)
+        if len(self.long_term) > self.long_limit:
+            self.long_term.sort(key=lambda m: (m.importance, m.created))
+            self.long_term.pop(0)
 
-    # ---------- 读取 ----------
-    def recall(self, query: str, top_k: int = 3) -> List[MemoryItem]:
-        """在短期与长期记忆中召回与 query 最相关的 top_k 条。"""
-        candidates = list(self._short)
-        if query:
-            candidates += self._index.get(query, [])
-        else:
-            candidates += self._long
-        ranked = sorted(candidates, key=lambda m: m.score(query), reverse=True)
-        return ranked[:top_k]
+    def retrieve(self, query: str, top_k: int = 3) -> List[str]:
+        """跨两层记忆按关键词命中和重要性检索内容。"""
+        tokens = [t for t in query.lower().split() if t]
+        scored: List[tuple[float, MemoryItem]] = []
+        for item in self.short_term + self.long_term:
+            text = item.content.lower()
+            hits = sum(1 for t in tokens if t in text)
+            if hits:
+                item.hits += 1
+                score = hits * 0.7 + item.importance * 0.3
+                scored.append((score, item))
+        scored.sort(key=lambda p: (p[0], p[1].created), reverse=True)
+        return [m.content for _, m in scored[:top_k]]
 
-    def forget(self, threshold: float = 0.2) -> int:
-        """清理长期记忆中重要性低于阈值的条目，返回清理数量。"""
-        kept = [m for m in self._long if m.importance >= threshold]
-        removed = len(self._long) - len(kept)
-        self._long = kept
-        self._index = {}
-        for m in kept:
-            for kw in set(m.content.split()):
-                self._index.setdefault(kw, []).append(m)
-        return removed
-
-    def stats(self) -> Dict[str, int]:
-        """返回记忆规模统计。"""
-        return {"short": len(self._short), "long": len(self._long),
-                "keywords": len(self._index)}
+    def consolidate(self, summarizer: Callable[[List[str]], str]) -> None:
+        """将短期记忆压缩为一条摘要并晋升长期。"""
+        if not self.short_term:
+            return
+        summary = summarizer([m.content for m in self.short_term])
+        self._promote(MemoryItem(f"[摘要] {summary}", importance=0.8))
+        self.short_term.clear()
 
 
-if __name__ == '__main__':
-    mem = AgentMemory(short_term_capacity=3)
-    for text in ["用户偏好中文回答", "部署环境是 kubernetes", "需要每日报告",
-                 "报告格式用 markdown", "禁止外传密钥"]:
-        mem.remember(text)
-    print("stats:", mem.stats())
-    for item in mem.recall("报告", top_k=2):
-        print("recall:", item.content, f"score={item.score('报告'):.2f}")
-    print("forgotten:", mem.forget(threshold=0.3), "| stats:", mem.stats())
+if __name__ == "__main__":
+    mem = AgentMemory(short_limit=3, long_limit=5)
+    mem.add("用户偏好使用 Python 编写脚本", 0.9)
+    mem.add("部署目标是 Kubernetes 集群", 0.7)
+    mem.add("临时对话：今天天气不错", 0.2)
+    mem.add("需要为服务配置监控告警", 0.8)  # 溢出，高重要性条目晋升
+    mem.add("数据库选用 PostgreSQL", 0.85)
+
+    print("短期:", [m.content for m in mem.short_term])
+    print("长期:", [m.content for m in mem.long_term])
+    print("检索 'Python':", mem.retrieve("Python"))
+    mem.consolidate(lambda xs: " / ".join(xs))
+    print("合并后长期条数:", len(mem.long_term))
