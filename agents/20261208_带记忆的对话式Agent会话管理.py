@@ -4,89 +4,82 @@ Auto-generated module skeleton.
 """
 
 # -*- coding: utf-8 -*-
-"""带记忆的对话式 Agent 会话管理模块（2026-12-08）。"""
-
+"""带记忆的对话式 Agent 会话管理 (2026-12-08)。"""
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 
-def llm_chat(messages: List[Dict[str, str]]) -> str:
-    """占位 LLM 调用：真实实现应返回模型回复。"""
-    return f"[echo] {messages[-1]['content'] if messages else ''}"
-
-
-@dataclass
-class Turn:
-    """单轮对话记录。"""
-    role: str
-    content: str
+def call_llm(messages: List[Dict[str, str]]) -> str:
+    """占位 LLM 接口：返回基于最后一条用户消息的模拟回复。"""
+    last = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+    return f"[LLM] 已理解: {last}"
 
 
 @dataclass
 class Session:
-    """会话容器，保存多轮对话与元信息。"""
-    session_id: str
-    history: List[Turn] = field(default_factory=list)
+    """单个会话状态：保存历史消息、记忆摘要与元数据。"""
+    session_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    history: List[Dict[str, str]] = field(default_factory=list)
     memory: Dict[str, str] = field(default_factory=dict)
+    max_turns: int = 20
+
+    def add(self, role: str, content: str) -> None:
+        self.history.append({"role": role, "content": content})
+        if len(self.history) > self.max_turns * 2:
+            self._compress()
+
+    def _compress(self) -> None:
+        """裁剪早期消息，并把摘要写入记忆。"""
+        dropped = self.history[: len(self.history) // 2]
+        self.memory["summary"] = " | ".join(m["content"] for m in dropped)[:200]
+        self.history = self.history[len(dropped):]
 
 
-class ConversationalAgent:
-    """带记忆的对话式 Agent，管理多会话上下文与长期记忆。
+class ConversationAgent:
+    """带记忆的对话式 Agent，管理多会话与上下文注入。"""
 
-    特性：
-    - 按 session 隔离对话历史；
-    - 维护跨轮次的键值记忆；
-    - 发送消息时自动拼装最近 N 轮上下文与记忆。
-    """
-
-    def __init__(self, llm: Callable[[List[Dict[str, str]]], str] = llm_chat,
-                 window: int = 6) -> None:
-        self._llm = llm
-        self._window = window
+    def __init__(self, llm: Callable[[List[Dict[str, str]]], str] = call_llm) -> None:
         self._sessions: Dict[str, Session] = {}
+        self._llm = llm
 
-    def create_session(self, session_id: str) -> Session:
-        """创建会话；若已存在则直接返回。"""
-        if session_id not in self._sessions:
-            self._sessions[session_id] = Session(session_id=session_id)
-        return self._sessions[session_id]
+    def new_session(self) -> Session:
+        """创建新会话并登记。"""
+        s = Session()
+        self._sessions[s.session_id] = s
+        return s
 
-    def remember(self, session_id: str, key: str, value: str) -> None:
-        """写入长期记忆。"""
-        self.create_session(session_id).memory[key] = value
+    def _build_context(self, session: Session) -> List[Dict[str, str]]:
+        """拼接系统提示、记忆摘要与最近历史。"""
+        ctx: List[Dict[str, str]] = [{"role": "system", "content": "你是一个有记忆的助手。"}]
+        if session.memory.get("summary"):
+            ctx.append({"role": "system", "content": f"历史记忆: {session.memory['summary']}"})
+        ctx.extend(session.history)
+        return ctx
 
-    def _build_messages(self, session: Session, user_input: str) -> List[Dict[str, str]]:
-        """构建发送给 LLM 的消息列表。"""
-        messages: List[Dict[str, str]] = []
-        if session.memory:
-            mem = "; ".join(f"{k}={v}" for k, v in session.memory.items())
-            messages.append({"role": "system", "content": f"记忆: {mem}"})
-        for turn in session.history[-self._window:]:
-            messages.append({"role": turn.role, "content": turn.content})
-        messages.append({"role": "user", "content": user_input})
-        return messages
-
-    def send(self, session_id: str, user_input: str) -> str:
-        """发送用户消息并返回 Agent 回复，同时更新历史。"""
-        session = self.create_session(session_id)
-        messages = self._build_messages(session, user_input)
-        reply = self._llm(messages)
-        session.history.append(Turn("user", user_input))
-        session.history.append(Turn("assistant", reply))
+    def chat(self, session_id: str, user_input: str) -> str:
+        """处理一轮用户输入，返回 Agent 回复。"""
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise KeyError(f"未找到会话: {session_id}")
+        session.add("user", user_input)
+        reply = self._llm(self._build_context(session))
+        session.add("assistant", reply)
         return reply
 
-    def reset(self, session_id: str) -> None:
-        """清空指定会话。"""
-        self._sessions.pop(session_id, None)
+    def recall(self, session_id: str) -> Dict[str, str]:
+        """返回会话的长期记忆。"""
+        return dict(self._sessions[session_id].memory)
 
 
 if __name__ == '__main__':
-    agent = ConversationalAgent()
-    agent.remember("s1", "name", "小明")
-    print(agent.send("s1", "你好，我叫什么？"))
-    print(agent.send("s1", "今天天气如何？"))
-    print("历史轮数:", len(agent._sessions["s1"].history))
-    agent.reset("s1")
-    print("重置后会话存在:", "s1" in agent._sessions)
+    agent = ConversationAgent()
+    sess = agent.new_session()
+    print("会话 ID:", sess.session_id)
+    for q in ["你好，我叫小明", "我喜欢 Python", "你还记得我吗？"]:
+        print(f"用户: {q}")
+        print(f"Agent: {agent.chat(sess.session_id, q)}")
+    print("记忆:", agent.recall(sess.session_id))
+    print("历史轮数:", len(sess.history))
