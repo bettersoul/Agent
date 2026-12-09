@@ -3,97 +3,66 @@ Agent 任务调度与优先级队列
 Auto-generated module skeleton.
 """
 
-"""Agent 任务调度与优先级队列模块 (2026-12-09)。"""
+"""Agent 任务调度与优先级队列模块（2026-12-09）。"""
+from __future__ import annotations
 
 import heapq
+import itertools
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 
 @dataclass(order=True)
 class Task:
-    """可调度任务，按优先级升序排列（数值越小优先级越高）。"""
+    """待调度任务：优先级数值越小越先执行，同优先级按入队顺序。"""
     priority: int
-    seq: int = field(compare=True)
+    seq: int
     name: str = field(compare=False)
-    fn: Callable[..., Any] = field(compare=False, repr=False)
-    state: str = field(default="pending", compare=False)
+    fn: Callable[[], object] = field(compare=False, default=lambda: None)
+    created_at: float = field(compare=False, default_factory=time.time)
 
 
-class TaskScheduler:
-    """基于堆的 Agent 任务调度器，支持优先级、撤销与统计。"""
+class Scheduler:
+    """基于优先级堆的 Agent 任务调度器，支持入队、出队与批量执行。"""
 
     def __init__(self) -> None:
         self._heap: List[Task] = []
-        self._seq = 0
-        self._cancelled: Dict[int, bool] = {}
-        self.done = 0
-        self.failed = 0
+        self._counter = itertools.count()
+        self._results: Dict[str, object] = {}
 
-    def submit(self, name: str, fn: Callable[..., Any], priority: int = 10) -> Task:
-        """提交任务，返回任务句柄。"""
-        task = Task(priority=priority, seq=self._seq, name=name, fn=fn)
-        self._seq += 1
+    def submit(self, name: str, fn: Callable[[], object], priority: int = 5) -> Task:
+        """提交任务，priority 越小越先执行。"""
+        task = Task(priority, next(self._counter), name, fn)
         heapq.heappush(self._heap, task)
         return task
 
-    def cancel(self, task: Task) -> None:
-        """惰性撤销：标记后出队时跳过。"""
-        if task.state == "pending":
-            task.state = "cancelled"
-            self._cancelled[task.seq] = True
-
     def pop(self) -> Optional[Task]:
-        """取出最高优先级有效任务，无任务返回 None。"""
+        """取出最高优先级任务，队列为空时返回 None。"""
+        return heapq.heappop(self._heap) if self._heap else None
+
+    def run_all(self) -> Dict[str, object]:
+        """按优先级依次执行全部任务，返回 {任务名: 结果}。"""
         while self._heap:
-            task = heapq.heappop(self._heap)
-            if task.state == "cancelled":
-                continue
-            return task
-        return None
-
-    def run_next(self) -> Optional[str]:
-        """执行下一个任务，返回任务名。"""
-        task = self.pop()
-        if task is None:
-            return None
-        try:
-            task.fn()
-            task.state = "done"
-            self.done += 1
-        except Exception:
-            task.state = "failed"
-            self.failed += 1
-        return task.name
-
-    def run_all(self) -> List[str]:
-        """按优先级执行全部任务。"""
-        executed: List[str] = []
-        while (name := self.run_next()) is not None:
-            executed.append(name)
-        return executed
+            task = self.pop()
+            assert task is not None
+            try:
+                self._results[task.name] = task.fn()
+            except Exception as exc:  # 单个任务失败不影响后续调度
+                self._results[task.name] = exc
+        return self._results
 
     def __len__(self) -> int:
         return len(self._heap)
 
 
-if __name__ == "__main__":
-    sched = TaskScheduler()
-    log: List[str] = []
-
-    def make(label: str) -> Callable[[], None]:
-        return lambda: log.append(label)
-
-    sched.submit("low", make("low"), priority=30)
-    sched.submit("high", make("high"), priority=1)
-    sched.submit("mid", make("mid"), priority=15)
-    bad = sched.submit("cancel_me", make("cancel_me"), priority=5)
-    sched.cancel(bad)
-
-    print("队列长度:", len(sched))
-    order = sched.run_all()
-    print("执行顺序:", order)
-    print("实际日志:", log)
-    print(f"成功={sched.done} 失败={sched.failed}")
-    time.sleep(0)
+if __name__ == '__main__':
+    scheduler = Scheduler()
+    scheduler.submit("low", lambda: "low done", priority=9)
+    scheduler.submit("high", lambda: "high done", priority=1)
+    scheduler.submit("mid", lambda: "mid done", priority=5)
+    scheduler.submit("boom", lambda: 1 / 0, priority=3)
+    print("队列长度:", len(scheduler))
+    print("首个任务:", scheduler.pop().name)  # high
+    for name, result in scheduler.run_all().items():
+        print(f"{name}: {result!r}")
