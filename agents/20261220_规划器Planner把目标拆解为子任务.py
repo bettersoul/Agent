@@ -3,93 +3,76 @@
 Auto-generated module skeleton.
 """
 
-"""Planner：把目标拆解为子任务 (2026-12-20)。"""
+"""Planner: 把目标拆解为子任务。日期标记 2026-12-20。"""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 def llm_call(prompt: str) -> str:
-    """LLM 占位函数：真实环境中替换为模型调用。"""
-    return prompt
+    """占位 LLM 调用：返回 JSON 形式的子任务列表。"""
+    return json.dumps([{"id": "t1", "title": "调研并收集资料", "deps": []},
+                       {"id": "t2", "title": "实现核心逻辑", "deps": ["t1"]},
+                       {"id": "t3", "title": "编写测试并验证", "deps": ["t2"]}],
+                      ensure_ascii=False)
 
 
 @dataclass
-class Subtask:
-    """单个子任务。"""
-    name: str
+class Task:
+    """一个可执行的子任务节点。"""
+    id: str
+    title: str
     deps: List[str] = field(default_factory=list)
-    done: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"id": self.id, "title": self.title, "deps": list(self.deps)}
 
 
 class Planner:
-    """把高层目标拆解为带依赖关系的子任务序列。
+    """把高层目标拆解为带依赖关系的子任务列表，并给出执行顺序。"""
 
-    通过可注入的 ``llm`` 生成任务描述，并解析为 Subtask 列表；
-    支持按依赖顺序执行与简单重规划。
-    """
+    def __init__(self, llm: Optional[Callable[[str], str]] = None) -> None:
+        self._llm = llm or llm_call
 
-    def __init__(self, llm: Callable[[str], str] = llm_call) -> None:
-        self._llm = llm
-        self.tasks: List[Subtask] = []
+    def plan(self, goal: str, max_tasks: int = 8) -> List[Task]:
+        """调用 LLM 生成子任务；解析失败则退化为单任务方案。"""
+        prompt = (f"将目标拆解为不超过 {max_tasks} 个子任务，"
+                  f"返回 JSON 数组，元素含 id/title/deps。目标：{goal}")
+        try:
+            raw = self._llm(prompt)
+            items = json.loads(raw)
+            tasks = [Task(str(i["id"]), str(i["title"]), [str(d) for d in i.get("deps", [])])
+                     for i in items][:max_tasks]
+            return tasks or [Task("t1", goal)]
+        except (json.JSONDecodeError, KeyError, TypeError):
+            return [Task("t1", goal)]
 
-    def plan(self, goal: str) -> List[Subtask]:
-        """将 goal 拆解为子任务列表，格式每行 'name | dep1,dep2'。"""
-        raw = self._llm(f"拆解目标: {goal}")
-        tasks: List[Subtask] = []
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            name, _, deps = line.partition("|")
-            tasks.append(Subtask(
-                name=name.strip(),
-                deps=[d.strip() for d in deps.split(",") if d.strip()],
-            ))
-        self.tasks = tasks
-        return tasks
-
-    def ready_tasks(self) -> List[Subtask]:
-        """返回依赖均已完成的待执行子任务。"""
-        done = {t.name for t in self.tasks if t.done}
-        return [t for t in self.tasks
-                if not t.done and all(d in done for d in t.deps)]
-
-    def execute(self, runner: Callable[[Subtask], bool]) -> Dict[str, bool]:
-        """按依赖顺序执行，返回每个任务的结果。"""
-        results: Dict[str, bool] = {}
-        while True:
-            pending = self.ready_tasks()
-            if not pending:
+    @staticmethod
+    def order(tasks: List[Task]) -> List[Task]:
+        """拓扑排序；存在环时按原始顺序追加剩余节点。"""
+        index = {t.id: t for t in tasks}
+        pending = {t.id: set(d for d in t.deps if d in index) for t in tasks}
+        result: List[Task] = []
+        while pending:
+            ready = [tid for tid, deps in pending.items() if not deps]
+            if not ready:
+                result.extend(index[tid] for tid in pending)
                 break
-            for task in pending:
-                ok = runner(task)
-                task.done = ok
-                results[task.name] = ok
-        return results
+            for tid in ready:
+                result.append(index[tid])
+                pending.pop(tid)
+            for deps in pending.values():
+                deps.difference_update(ready)
+        return result
 
-    def is_complete(self) -> bool:
-        """所有子任务是否均已完成。"""
-        return bool(self.tasks) and all(t.done for t in self.tasks)
+    def run(self, goal: str) -> List[Dict[str, Any]]:
+        """一键拆解并排序，返回可序列化结果。"""
+        return [t.to_dict() for t in self.order(self.plan(goal))]
 
 
 if __name__ == "__main__":
-    def fake_llm(prompt: str) -> str:
-        return "\n".join([
-            "收集需求 |",
-            "设计方案 | 收集需求",
-            "编写代码 | 设计方案",
-            "运行测试 | 编写代码",
-        ])
-
-    planner = Planner(llm=fake_llm)
-    for t in planner.plan("构建一个待办事项应用"):
-        print(f"任务: {t.name} 依赖: {t.deps}")
-
-    def runner(t: Subtask) -> bool:
-        print(f"执行 {t.name} ...")
-        return True
-
-    print("结果:", planner.execute(runner))
-    print("是否完成:", planner.is_complete())
+    planner = Planner()
+    for step, task in enumerate(planner.run("构建一个模块化的 AI Agent 框架"), 1):
+        print(f"{step}. [{task['id']}] {task['title']} <- {task['deps']}")
