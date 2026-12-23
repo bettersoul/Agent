@@ -3,57 +3,92 @@ agnet Loop 设计框架
 Auto-generated module skeleton.
 """
 
-"""Agent Loop 设计框架：可插拔的感知-决策-执行循环。"""
+"""Agent Loop 设计框架 —— 最小可运行原型 (2026-12-23)。"""
+from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Protocol
+
+
+class LLMClient(Protocol):
+    """LLM 调用接口，具体实现由外部提供。"""
+    def chat(self, messages: List[Dict[str, str]]) -> str: ...
+
+
+@dataclass
+class Tool:
+    """可被 Agent 调用的工具。"""
+    name: str
+    func: Callable[[str], str]
+    description: str = ""
+
+
+@dataclass
+class StepResult:
+    """单步执行结果。"""
+    thought: str
+    action: Optional[str] = None
+    observation: Optional[str] = None
 
 
 class AgentLoop:
-    """一个最小可用的 Agent 循环框架。
+    """Agent 主循环：思考 -> 行动 -> 观察，直到给出最终答案或达到上限。
 
-    通过注册工具与钩子，实现「观察 -> 决策 -> 执行」的可扩展循环。
+    设计要点：
+      1. 依赖注入 LLM 与工具注册表，便于测试与替换；
+      2. 循环上限可配置，避免死循环；
+      3. 每一步都记录上下文消息，供后续推理使用。
     """
 
-    def __init__(self, name: str, max_steps: int = 5) -> None:
-        self.name = name
+    def __init__(self, llm: LLMClient, tools: List[Tool], max_steps: int = 5) -> None:
+        self.llm = llm
         self.max_steps = max_steps
-        self.tools: Dict[str, Callable[[str], str]] = {}
-        self.history: List[str] = []
+        self.tools: Dict[str, Tool] = {t.name: t for t in tools}
+        self.messages: List[Dict[str, str]] = []
 
-    def register_tool(self, name: str, func: Callable[[str], str]) -> None:
-        """注册一个工具函数，签名接收字符串并返回字符串。"""
-        self.tools[name] = func
+    def _parse(self, text: str) -> tuple[str, Optional[str], Optional[str]]:
+        """解析 LLM 输出，约定格式为 'THOUGHT|ACTION|ARG'。"""
+        parts = [p.strip() for p in text.split("|")]
+        thought = parts[0] if parts else ""
+        action = parts[1] if len(parts) > 1 and parts[1] else None
+        arg = parts[2] if len(parts) > 2 and parts[2] else None
+        return thought, action, arg
 
-    def think(self, observation: str) -> str:
-        """决策占位函数：返回要调用的工具名，空字符串表示结束。"""
-        return "echo" if observation and "echo" in self.tools else ""
-
-    def act(self, tool: str, payload: str) -> str:
-        """执行指定工具并记录到历史。"""
-        if tool not in self.tools:
-            raise KeyError(f"未知工具: {tool}")
-        result = self.tools[tool](payload)
-        self.history.append(f"{tool}:{result}")
-        return result
-
-    def run(self, task: str) -> List[str]:
-        """驱动循环，直到决策为空或达到最大步数。"""
-        observation = task
+    def run(self, task: str) -> str:
+        """执行任务，返回最终答案。"""
+        self.messages = [{"role": "user", "content": task}]
         for _ in range(self.max_steps):
-            tool = self.think(observation)
-            if not tool:
-                break
-            observation = self.act(tool, observation)
-        return self.history
+            raw = self.llm.chat(self.messages)
+            thought, action, arg = self._parse(raw)
+            if action is None:
+                return thought
+            tool = self.tools.get(action)
+            if tool is None:
+                obs = f"未知工具: {action}"
+            else:
+                try:
+                    obs = tool.func(arg or "")
+                except Exception as exc:  # noqa: BLE001
+                    obs = f"工具执行失败: {exc}"
+            self.messages.append({"role": "assistant", "content": raw})
+            self.messages.append({"role": "tool", "content": obs})
+        return "达到最大步数，未能得出结论"
 
 
-def llm_placeholder(prompt: str) -> str:
-    """LLM 调用占位函数。"""
-    return f"[LLM]{prompt}"
+class _DemoLLM:
+    """占位 LLM：按预设脚本返回，用于演示。"""
+    def __init__(self, script: List[str]) -> None:
+        self.script = script
+        self.i = 0
+
+    def chat(self, messages: List[Dict[str, str]]) -> str:
+        out = self.script[self.i % len(self.script)]
+        self.i += 1
+        return out
 
 
 if __name__ == "__main__":
-    agent = AgentLoop("demo", max_steps=3)
-    agent.register_tool("echo", lambda s: s.upper())
-    agent.register_tool("llm", llm_placeholder)
-    print("结果:", agent.run("echo hello"))
+    calc = Tool("calc", lambda s: str(eval(s)), "计算表达式")
+    llm = _DemoLLM(["需要计算|calc|2+3", "结果是 5"])
+    agent = AgentLoop(llm, [calc], max_steps=3)
+    print(agent.run("2+3 等于多少？"))
