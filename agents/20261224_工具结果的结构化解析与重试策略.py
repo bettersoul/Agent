@@ -3,8 +3,7 @@
 Auto-generated module skeleton.
 """
 
-# 日期标记：2026-12-24
-"""工具结果的结构化解析与重试策略模块。"""
+"""工具结果的结构化解析与重试策略模块。日期标记: 2026-12-24"""
 from __future__ import annotations
 
 import json
@@ -12,89 +11,91 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+__all__ = ["ToolResult", "ParseError", "ToolResultParser", "RetryPolicy", "RetryableToolRunner"]
+
+
+class ParseError(ValueError):
+    """工具结果无法按预期结构解析时抛出。"""
+
 
 @dataclass
-class ParseRetryPolicy:
-    """工具结果解析与重试策略。
+class ToolResult:
+    """单次工具调用的解析结果。"""
 
-    负责将工具返回的原始文本解析为结构化数据，并在解析失败或结果不完整时
-    按指数退避执行有限次重试。``parser`` 接受原始文本返回结构化结果；
-    ``validator`` 可选，用于校验解析结果是否可接受。
-    """
+    ok: bool
+    data: Optional[dict[str, Any]] = None
+    error: Optional[str] = None
+    attempts: int = 1
+    latency: float = 0.0
+
+
+@dataclass
+class RetryPolicy:
+    """重试策略配置：最大次数、基础退避、是否指数增长。"""
 
     max_attempts: int = 3
     base_delay: float = 0.1
-    backoff: float = 2.0
-    parser: Callable[[str], Any] = json.loads
-    validator: Optional[Callable[[Any], bool]] = None
-    errors: list[str] = field(default_factory=list)
+    exponential: bool = True
+    retry_on_parse_error: bool = True
+    sleep: Callable[[float], None] = time.sleep
 
-    def parse(self, raw: str) -> Any:
-        """解析并校验工具结果，失败时按策略重试，最终失败则抛出异常。"""
-        last_exc: Optional[Exception] = None
-        for attempt in range(1, self.max_attempts + 1):
+    def delay_for(self, attempt: int) -> float:
+        """计算第 attempt 次失败后的等待秒数（attempt 从 1 开始）。"""
+        if attempt <= 0:
+            return 0.0
+        return self.base_delay * (2 ** (attempt - 1)) if self.exponential else self.base_delay
+
+
+class ToolResultParser:
+    """将工具的原始响应（字符串/字典）解析为结构化 ToolResult。"""
+
+    def __init__(self, required_keys: tuple[str, ...] = ("status", "data")) -> None:
+        self.required_keys = required_keys
+
+    def parse(self, raw: Any) -> ToolResult:
+        """解析原始响应，失败时返回 ok=False 并携带错误信息。"""
+        try:
+            payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+            if not isinstance(payload, dict):
+                raise ParseError(f"期望 dict，实际为 {type(payload).__name__}")
+            missing = [k for k in self.required_keys if k not in payload]
+            if missing:
+                raise ParseError(f"缺少必需字段: {', '.join(missing)}")
+            if payload.get("status") != "ok":
+                return ToolResult(ok=False, error=str(payload.get("error") or payload.get("status")))
+            return ToolResult(ok=True, data=payload)
+        except (json.JSONDecodeError, ParseError, TypeError) as exc:
+            return ToolResult(ok=False, error=f"{type(exc).__name__}: {exc}")
+
+
+class RetryableToolRunner:
+    """组合解析器与重试策略，执行可重试的工具调用。"""
+
+    def __init__(self, parser: ToolResultParser, policy: Optional[RetryPolicy] = None) -> None:
+        self.parser = parser
+        self.policy = policy or RetryPolicy()
+
+    def run(self, call: Callable[[], Any]) -> ToolResult:
+        """执行 call 并按策略重试；返回最后一次解析结果。"""
+        start = time.perf_counter()
+        last: ToolResult = ToolResult(ok=False, error="未执行")
+        for attempt in range(1, self.policy.max_attempts + 1):
             try:
-                data = self._extract(raw)
-                result = self.parser(data)
-                if self.validator is not None and not self.validator(result):
-                    raise ValueError("解析结果未通过校验")
-                return result
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                self.errors.append(f"attempt={attempt}: {exc}")
-                if attempt < self.max_attempts:
-                    time.sleep(self.base_delay * (self.backoff ** (attempt - 1)))
-        raise RuntimeError(f"解析失败，已重试 {self.max_attempts} 次: {last_exc}") from last_exc
-
-    @staticmethod
-    def _extract(raw: str) -> str:
-        """从工具输出中提取首个 JSON 对象或数组片段，失败则返回原文。"""
-        text = raw.strip()
-        start = next((i for i, c in enumerate(text) if c in "[{"), -1)
-        if start == -1:
-            return text
-        opener = text[start]
-        closer = "]" if opener == "[" else "}"
-        depth, in_str, esc = 0, False, False
-        for i in range(start, len(text)):
-            ch = text[i]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-                continue
-            if ch == '"':
-                in_str = True
-            elif ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    return text[start:i + 1]
-        return text
-
-
-def fake_llm_call(prompt: str) -> str:
-    """占位 LLM 调用接口：返回带噪声的工具结果文本。"""
-    return f"工具输出 (prompt={prompt}): {{\"status\": \"ok\", \"items\": [1, 2, 3]}}"
+                last = self.parser.parse(call())
+                last.attempts = attempt
+            except Exception as exc:  # 工具自身抛错也视为一次失败
+                last = ToolResult(ok=False, error=f"call failed: {exc}", attempts=attempt)
+            if last.ok or not self.policy.retry_on_parse_error:
+                break
+            if attempt < self.policy.max_attempts:
+                self.policy.sleep(self.policy.delay_for(attempt))
+        last.latency = round(time.perf_counter() - start, 4)
+        return last
 
 
 if __name__ == "__main__":
-    policy = ParseRetryPolicy(
-        max_attempts=3,
-        validator=lambda d: isinstance(d, dict) and d.get("status") == "ok",
-    )
-    raw = fake_llm_call("列出条目")
-    data = policy.parse(raw)
-    print("解析成功:", data)
-    print("重试记录:", policy.errors)
-
-    bad = ParseRetryPolicy(max_attempts=2, base_delay=0.01)
-    try:
-        bad.parse("不是 JSON 内容")
-    except RuntimeError as exc:
-        print("预期失败:", exc)
-        print("重试记录:", bad.errors)
+    responses = ["{bad json", json.dumps({"status": "error", "error": "busy"}),
+                 json.dumps({"status": "ok", "data": {"value": 42}})]
+    runner = RetryableToolRunner(ToolResultParser(), RetryPolicy(max_attempts=3, base_delay=0.01))
+    result = runner.run(lambda: responses.pop(0))
+    print(result)
