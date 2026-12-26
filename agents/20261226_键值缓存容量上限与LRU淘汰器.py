@@ -4,105 +4,90 @@ Auto-generated module skeleton.
 """
 
 """键值缓存容量上限与 LRU 淘汰器 (2026-12-26)。"""
-from __future__ import annotations
-
 from collections import OrderedDict
-from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Dict, Generic, Optional, TypeVar
+
+K = TypeVar("K")
+V = TypeVar("V")
 
 
-@dataclass
-class CacheEntry:
-    """单条缓存项，记录键、值以及最近一次访问序号。"""
-    key: str
-    value: Any
-    last_used: int = 0
+class LRUCache(Generic[K, V]):
+    """有容量上限的键值缓存，超限时按 LRU 淘汰最久未使用条目。
 
-
-class LRUCache:
-    """带容量上限的键值缓存，超出容量时按最近最少使用（LRU）淘汰。
-
-    内部使用 OrderedDict 维护访问顺序：最左为最近最少使用项。
-    所有读写操作都会将对应键移动到最右端。
+    线程安全由调用方保证（单线程使用）。所有读写操作都会刷新条目的最近使用顺序；
+    读取不存在的键返回 None 且不修改缓存状态。
     """
 
-    def __init__(self, capacity: int, on_evict: Optional[Callable[[str, Any], None]] = None) -> None:
+    def __init__(self, capacity: int, on_evict: Optional[Callable[[K, V], None]] = None) -> None:
         if capacity <= 0:
             raise ValueError("capacity must be positive")
         self._capacity: int = capacity
-        self._store: OrderedDict[str, CacheEntry] = OrderedDict()
-        self._clock: int = 0
-        self._hits: int = 0
-        self._misses: int = 0
-        self._evictions: int = 0
+        self._data: "OrderedDict[K, V]" = OrderedDict()
         self._on_evict = on_evict
+        self.hits: int = 0
+        self.misses: int = 0
+        self.evictions: int = 0
 
     @property
     def capacity(self) -> int:
         return self._capacity
 
-    def __len__(self) -> int:
-        return len(self._store)
+    @property
+    def size(self) -> int:
+        return len(self._data)
 
-    def __contains__(self, key: str) -> bool:
-        return key in self._store
+    def get(self, key: K, default: Optional[V] = None) -> Optional[V]:
+        """读取键并刷新其最近使用位置；未命中返回 default。"""
+        if key not in self._data:
+            self.misses += 1
+            return default
+        self._data.move_to_end(key)
+        self.hits += 1
+        return self._data[key]
 
-    def _touch(self, key: str) -> CacheEntry:
-        entry = self._store[key]
-        self._clock += 1
-        entry.last_used = self._clock
-        self._store.move_to_end(key)
-        return entry
-
-    def get(self, key: str, default: Any = None) -> Any:
-        """读取键值；命中则刷新 LRU 顺序，否则返回 default。"""
-        if key in self._store:
-            self._hits += 1
-            return self._touch(key).value
-        self._misses += 1
-        return default
-
-    def put(self, key: str, value: Any) -> None:
-        """写入键值；容量已满时淘汰最久未使用的项。"""
-        if key in self._store:
-            self._store[key].value = value
-            self._touch(key)
+    def put(self, key: K, value: V) -> None:
+        """写入键值；若容量超限则淘汰最久未使用条目。"""
+        if key in self._data:
+            self._data.move_to_end(key)
+            self._data[key] = value
             return
-        if len(self._store) >= self._capacity:
+        while len(self._data) >= self._capacity:
             self._evict_one()
-        self._clock += 1
-        self._store[key] = CacheEntry(key=key, value=value, last_used=self._clock)
+        self._data[key] = value
 
     def _evict_one(self) -> None:
-        old_key, old_entry = self._store.popitem(last=False)
-        self._evictions += 1
+        if not self._data:
+            return
+        old_key, old_val = self._data.popitem(last=False)
+        self.evictions += 1
         if self._on_evict is not None:
-            self._on_evict(old_key, old_entry.value)
+            self._on_evict(old_key, old_val)
 
-    def keys(self) -> Iterator[str]:
-        """按 LRU→MRU 顺序返回键。"""
-        return iter(self._store.keys())
+    def set_capacity(self, capacity: int) -> None:
+        """动态调整容量，超出部分按 LRU 顺序连续淘汰。"""
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self._capacity = capacity
+        while len(self._data) > self._capacity:
+            self._evict_one()
 
-    def stats(self) -> dict[str, int]:
-        return {
-            "size": len(self._store),
-            "capacity": self._capacity,
-            "hits": self._hits,
-            "misses": self._misses,
-            "evictions": self._evictions,
-        }
+    def keys(self) -> list[K]:
+        """按最近使用顺序（旧->新）返回当前键列表。"""
+        return list(self._data.keys())
 
-    def clear(self) -> None:
-        self._store.clear()
+    def snapshot(self) -> Dict[str, Any]:
+        return {"capacity": self._capacity, "size": len(self._data),
+                "hits": self.hits, "misses": self.misses, "evictions": self.evictions}
 
 
 if __name__ == "__main__":
-    evicted: list[tuple[str, Any]] = []
-    cache = LRUCache(capacity=3, on_evict=lambda k, v: evicted.append((k, v)))
-    for k, v in [("a", 1), ("b", 2), ("c", 3)]:
-        cache.put(k, v)
-    assert cache.get("a") == 1          # 命中，a 变为最近使用
-    cache.put("d", 4)                    # 淘汰最久未使用的 b
-    print("keys:", list(cache.keys()))
-    print("evicted:", evicted)
-    print("stats:", cache.stats())
+    evicted: list[tuple[str, int]] = []
+    cache: LRUCache[str, int] = LRUCache(capacity=3, on_evict=lambda k, v: evicted.append((k, v)))
+    for name, val in [("a", 1), ("b", 2), ("c", 3)]:
+        cache.put(name, val)
+    print("命中 a:", cache.get("a"), "| 当前顺序:", cache.keys())
+    cache.put("d", 4)  # 应淘汰最久未使用的 b
+    print("淘汰记录:", evicted, "| 当前顺序:", cache.keys())
+    print("读取缺失键 z:", cache.get("z", -1), "| 统计:", cache.snapshot())
+    cache.set_capacity(2)
+    print("缩容后顺序:", cache.keys(), "| 淘汰记录:", evicted)
