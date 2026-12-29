@@ -1,89 +1,106 @@
 package main
 
+// 2026-12-29 channel 多路复用与超时汇总模块
+
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-// Result 表示单个通道的聚合结果
+// Result 表示单路输入的结果。
 type Result struct {
 	Source string
 	Value  int
 	Err    error
 }
 
-// FanIn 将多个通道多路复用到同一输出通道，支持超时与取消，返回汇总结果
-// sources 中任一通道产生值都会被转发；超时后停止接收并关闭输出。
-func FanIn(ctx context.Context, timeout time.Duration, sources map[string]chan int) ([]Result, error) {
+// Source 定义一个输入源，Send 负责向通道推送数据。
+type Source struct {
+	Name string
+	Fn   func(ctx context.Context, out chan<- Result) error
+}
+
+// Mux 多路复用所有输入源，返回汇总后的结果列表。
+// 任一源出错立即取消其余源并返回汇总错误；超时返回 context.DeadlineExceeded。
+func Mux(ctx context.Context, timeout time.Duration, srcs []Source) ([]Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out := make(chan Result, len(sources))
+
+	merged := make(chan Result, len(srcs))
 	var wg sync.WaitGroup
-	for name, ch := range sources {
+	for _, s := range srcs {
 		wg.Add(1)
-		go func(name string, ch chan int) {
+		go func(s Source) {
 			defer wg.Done()
-			defer func() { // panic 保护，转为错误结果
-				if r := recover(); r != nil {
+			// 单源缓冲为 1，避免源阻塞在发送上
+			ch := make(chan Result, 1)
+			if err := s.Fn(ctx, ch); err != nil {
+				select {
+				case merged <- Result{Source: s.Name, Err: err}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			select {
+			case r, ok := <-ch:
+				if ok {
+					r.Source = s.Name
 					select {
-					case out <- Result{Source: name, Err: fmt.Errorf("panic: %v", r)}:
+					case merged <- r:
 					case <-ctx.Done():
 					}
 				}
-			}()
-			select {
-			case v, ok := <-ch:
-				if !ok {
-					out <- Result{Source: name, Err: errors.New("channel closed")}
-					return
-				}
-				select {
-				case out <- Result{Source: name, Value: v}:
-				case <-ctx.Done():
-				}
 			case <-ctx.Done():
 			}
-		}(name, ch)
+		}(s)
 	}
-	go func() { wg.Wait(); close(out) }()
-	var results []Result
-	var failed int64
-	for r := range out {
-		if r.Err != nil {
-			atomic.AddInt64(&failed, 1)
-			log.Printf("source=%s err=%v", r.Source, r.Err)
+
+	go func() { wg.Wait(); close(merged) }()
+
+	var out []Result
+	var errs []error
+	for {
+		select {
+		case r, ok := <-merged:
+			if !ok {
+				if len(errs) > 0 {
+					return out, fmt.Errorf("mux: %w", errors.Join(errs...))
+				}
+				return out, nil
+			}
+			if r.Err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", r.Source, r.Err))
+				cancel() // 快速失败，取消其余源
+				continue
+			}
+			out = append(out, r)
+		case <-ctx.Done():
+			return out, fmt.Errorf("mux: %w", ctx.Err())
 		}
-		results = append(results, r)
 	}
-	if ctx.Err() != nil {
-		return results, ctx.Err()
-	}
-	if n := atomic.LoadInt64(&failed); n > 0 {
-		return results, fmt.Errorf("%d source(s) failed", n)
-	}
-	return results, nil
 }
 
 func main() {
-	chA := make(chan int, 1)
-	chB := make(chan int, 1)
-	chC := make(chan int) // 永远阻塞，用于验证超时
-	chA <- 1
-	chB <- 2
-	sources := map[string]chan int{"A": chA, "B": chB, "C": chC}
-
-	start := time.Now()
-	results, err := FanIn(context.Background(), 200*time.Millisecond, sources)
-	close(chC) // 释放阻塞的 goroutine
-	close(chA)
-	close(chB)
-	log.Printf("elapsed=%v results=%d err=%v", time.Since(start), len(results), err)
-	for _, r := range results {
-		log.Printf("result source=%s value=%d err=%v", r.Source, r.Value, r.Err)
+	srcs := []Source{
+		{Name: "fast", Fn: func(ctx context.Context, out chan<- Result) error {
+			out <- Result{Value: 1}
+			return nil
+		}},
+		{Name: "slow", Fn: func(ctx context.Context, out chan<- Result) error {
+			select {
+			case out <- Result{Value: 2}:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}},
+		{Name: "bad", Fn: func(ctx context.Context, out chan<- Result) error {
+			return errors.New("simulated failure")
+		}},
 	}
+	res, err := Mux(context.Background(), 50*time.Millisecond, srcs)
+	fmt.Printf("results=%v err=%v\n", res, err)
 }
