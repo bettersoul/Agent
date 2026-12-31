@@ -1,136 +1,116 @@
+// 2026-12-31 Agent 任务调度与优先级队列：最小可运行实现
 package main
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
-	"log"
-	"os"
-	"os/signal"
 	"sync"
-	"syscall"
 	"time"
 )
 
-// Task 表示一个待调度的 Agent 任务。
+// Task 表示一个待调度的 Agent 任务
 type Task struct {
-	ID       string
-	Priority int
-	Run      func(ctx context.Context) error
+	ID       int
+	Priority int // 数值越大优先级越高
+	Cost     time.Duration
 }
 
-// Dispatcher 基于优先级通道调度任务，保证显式并发与优雅退出。
-type Dispatcher struct {
-	queues  map[int]chan Task
-	levels  []int
-	workers int
-	wg      sync.WaitGroup
-	done    chan struct{}
+// taskHeap 基于 container/heap 实现的最大堆（按 Priority 降序）
+type taskHeap []*Task
+
+func (h taskHeap) Len() int            { return len(h) }
+func (h taskHeap) Less(i, j int) bool  { return h[i].Priority > h[j].Priority }
+func (h taskHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
+func (h *taskHeap) Push(x interface{}) { *h = append(*h, x.(*Task)) }
+func (h *taskHeap) Pop() interface{} {
+	old := *h
+	n := len(old)
+	t := old[n-1]
+	*h = old[:n-1]
+	return t
 }
 
-// NewDispatcher 创建调度器，按优先级从高到低消费任务。
-func NewDispatcher(workers int, levels ...int) *Dispatcher {
-	d := &Dispatcher{queues: map[int]chan Task{}, levels: levels, workers: workers, done: make(chan struct{})}
-	for _, l := range levels {
-		d.queues[l] = make(chan Task, 128)
+// Scheduler 管理优先级队列与并发消费
+type Scheduler struct {
+	mu    sync.Mutex
+	hp    taskHeap
+	cond  *sync.Cond
+	done  chan int
+	stats int64
+}
+
+// NewScheduler 创建调度器
+func NewScheduler() *Scheduler {
+	s := &Scheduler{done: make(chan int, 64)}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+// Push 入队任务，通知等待的消费者
+func (s *Scheduler) Push(t *Task) {
+	s.mu.Lock()
+	heap.Push(&s.hp, t)
+	s.mu.Unlock()
+	s.cond.Signal()
+}
+
+// Pop 阻塞取最高优先级任务，ctx 取消时返回 (nil, false)
+func (s *Scheduler) Pop(ctx context.Context) (*Task, bool) {
+	// 用 goroutine 监听 ctx，避免 cond.Wait 不可中断
+	go func() {
+		<-ctx.Done()
+		s.cond.Broadcast()
+	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.hp.Len() == 0 {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		s.cond.Wait()
 	}
-	return d
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	return heap.Pop(&s.hp).(*Task), true
 }
 
-// Submit 将任务投递到对应优先级队列，队列满时阻塞直至可写入或上下文取消。
-func (d *Dispatcher) Submit(ctx context.Context, t Task) error {
-	ch, ok := d.queues[t.Priority]
-	if !ok {
-		return fmt.Errorf("unknown priority %d for task %s", t.Priority, t.ID)
-	}
-	select {
-	case ch <- t:
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("submit task %s: %w", t.ID, ctx.Err())
-	case <-d.done:
-		return fmt.Errorf("submit task %s: dispatcher closed", t.ID)
-	}
-}
-
-// Start 启动固定数量的 worker，按优先级轮询消费队列。
-func (d *Dispatcher) Start(ctx context.Context) {
-	for i := 0; i < d.workers; i++ {
-		d.wg.Add(1)
+// Run 启动固定数量 worker 消费任务
+func (s *Scheduler) Run(ctx context.Context, workers int) {
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
 		go func(id int) {
-			defer d.wg.Done()
+			defer wg.Done()
 			for {
-				var task Task
+				t, ok := s.Pop(ctx)
+				if !ok {
+					return
+				}
 				select {
+				case <-time.After(t.Cost):
+					s.done <- t.ID
+					fmt.Printf("worker=%d done task=%d prio=%d\n", id, t.ID, t.Priority)
 				case <-ctx.Done():
 					return
-				case <-d.done:
-					return
-				default:
-				}
-				// 优先级从高到低非阻塞探测，避免低优先级饿死高优先级。
-				selectTask := false
-				for _, l := range d.levels {
-					select {
-					case task = <-d.queues[l]:
-						selectTask = true
-					default:
-					}
-					if selectTask {
-						break
-					}
-				}
-				if !selectTask {
-					time.Sleep(5 * time.Millisecond)
-					continue
-				}
-				if err := task.Run(ctx); err != nil {
-					log.Printf("worker=%d task=%s priority=%d err=%v", id, task.ID, task.Priority, err)
-				} else {
-					log.Printf("worker=%d task=%s priority=%d ok", id, task.ID, task.Priority)
 				}
 			}
 		}(i)
 	}
-}
-
-// Shutdown 关闭调度器并等待所有 worker 退出。
-func (d *Dispatcher) Shutdown() {
-	close(d.done)
-	d.wg.Wait()
+	wg.Wait()
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	d := NewDispatcher(2, 10, 5, 1)
-	d.Start(ctx)
-
-	var submitted sync.WaitGroup
-	for i := 0; i < 12; i++ {
-		submitted.Add(1)
-		go func(i int) {
-			defer submitted.Done()
-			prio := []int{10, 5, 1}[i%3]
-			t := Task{
-				ID:       fmt.Sprintf("task-%02d", i),
-				Priority: prio,
-				Run: func(c context.Context) error {
-					select {
-					case <-time.After(50 * time.Millisecond):
-						return nil
-					case <-c.Done():
-						return c.Err()
-					}
-				},
-			}
-			if err := d.Submit(ctx, t); err != nil {
-				log.Printf("submit failed: %v", err)
-			}
-		}(i)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	s := NewScheduler()
+	for i := 1; i <= 8; i++ {
+		s.Push(&Task{ID: i, Priority: i % 3 * 10, Cost: 5 * time.Millisecond})
 	}
-	submitted.Wait()
-	time.Sleep(300 * time.Millisecond)
-	d.Shutdown()
-	fmt.Fprintln(os.Stdout, "dispatcher stopped")
+	s.Run(ctx, 2)
+	close(s.done)
+	for id := range s.done {
+		fmt.Println("completed:", id)
+	}
 }
