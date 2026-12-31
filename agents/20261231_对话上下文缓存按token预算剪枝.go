@@ -2,89 +2,104 @@ package main
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sync"
 	"time"
 )
 
-// Msg 对话消息，Tokens 为预估 token 数
-type Msg struct {
-	Role   string
-	Text   string
-	Tokens int
+// 消息结构体：一条对话消息
+type Message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	Tokens  int    `json:"tokens"`
 }
 
-// Cache 按 token 预算剪枝的对话上下文缓存
-type Cache struct {
-	mu      sync.Mutex
-	msgs    []Msg
-	total   int
-	budget  int
-	dropped int
+// 上下文缓存：按 token 预算剪枝
+type ContextCache struct {
+	mu       sync.RWMutex
+	messages []Message
+	budget   int
+	used     int
+	// 可观测性指标
+	evictions int
+	truncated int
 }
 
-func NewCache(budget int) *Cache {
-	return &Cache{budget: budget}
+// NewContextCache 创建带预算的上下文缓存
+func NewContextCache(budget int) *ContextCache {
+	return &ContextCache{budget: budget}
 }
 
-// Append 追加消息并裁剪超出预算的最旧消息，返回被裁剪条数
-func (c *Cache) Append(ctx context.Context, m Msg) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if m.Tokens < 0 {
-		return 0, errors.New("负 token 数不允许")
+// Add 添加消息，超出预算时从最旧消息开始剪枝
+func (c *ContextCache) Add(ctx context.Context, m Message) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.msgs = append(c.msgs, m)
-	c.total += m.Tokens
-	n := 0
-	for c.total > c.budget && len(c.msgs) > 1 { // 至少保留最新一条
-		c.total -= c.msgs[0].Tokens
-		c.msgs = c.msgs[1:]
-		n++
-		c.dropped++
+	if m.Tokens > c.budget {
+		// 单条消息超预算，截断内容语义由调用方负责，这里直接拒绝
+		c.truncated++
+		return fmt.Errorf("message tokens %d exceeds budget %d", m.Tokens, c.budget)
 	}
-	return n, nil
+	c.messages = append(c.messages, m)
+	c.used += m.Tokens
+	c.pruneLocked()
+	return nil
 }
 
-// Snapshot 返回当前上下文副本与统计信息
-func (c *Cache) Snapshot() ([]Msg, int, int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make([]Msg, len(c.msgs))
-	copy(out, c.msgs)
-	return out, c.total, c.dropped
+// pruneLocked 在持有锁时从最旧消息开始驱逐，直到满足预算
+func (c *ContextCache) pruneLocked() {
+	for c.used > c.budget && len(c.messages) > 0 {
+		oldest := c.messages[0]
+		c.messages = c.messages[1:]
+		c.used -= oldest.Tokens
+		c.evictions++
+		log.Printf("evicted role=%s tokens=%d used=%d", oldest.Role, oldest.Tokens, c.used)
+	}
+}
+
+// Snapshot 返回当前上下文的只读拷贝
+func (c *ContextCache) Snapshot() []Message {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]Message, len(c.messages))
+	copy(out, c.messages)
+	return out
+}
+
+// Stats 返回可观测指标
+func (c *ContextCache) Stats() map[string]int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return map[string]int{"messages": len(c.messages), "used": c.used, "budget": c.budget, "evictions": c.evictions, "truncated": c.truncated}
 }
 
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	c := NewCache(100) // 预算 100 tokens
-	in := []Msg{{"user", "hi", 20}, {"assistant", "hello", 30}, {"user", "deep dive", 70}, {"assistant", "answer", 25}}
+	cache := NewContextCache(100)
+
+	// 并发写入消息，验证锁与 context 控制
 	var wg sync.WaitGroup
-	for _, m := range in {
-		m := m
+	for i := 0; i < 5; i++ {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
-			n, err := c.Append(ctx, m)
-			if err != nil {
-				log.Printf("append err: %v", err)
-				return
+			msg := Message{Role: "user", Content: fmt.Sprintf("msg-%d", idx), Tokens: 30}
+			if err := cache.Add(ctx, msg); err != nil {
+				log.Printf("add error: %v", err)
 			}
-			if n > 0 {
-				log.Printf("dropped %d oldest messages (tokens=%d)", n, m.Tokens)
-			}
-		}()
+		}(i)
 	}
 	wg.Wait()
-	msgs, total, dropped := c.Snapshot()
-	fmt.Printf("kept=%d totalTokens=%d dropped=%d\n", len(msgs), total, dropped)
-	for i, m := range msgs {
-		fmt.Printf("  [%d] %s: %s (%d tokens)\n", i, m.Role, m.Text, m.Tokens)
-	}
+
+	// 结构化输出最终状态
+	stats, _ := json.Marshal(cache.Stats())
+	log.Printf("stats=%s", stats)
+	fmt.Printf("snapshot=%+v\n", cache.Snapshot())
 }
