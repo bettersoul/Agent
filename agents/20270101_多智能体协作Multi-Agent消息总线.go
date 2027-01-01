@@ -4,114 +4,142 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// Message 表示智能体间传递的消息
+// Message 是智能体之间传递的消息。
 type Message struct {
 	From, To string
-	Body     string
+	Payload  string
+	Seq      uint64
 }
 
-// Bus 是带缓冲的多智能体消息总线，支持优雅关闭
+// Bus 提供多智能体之间的消息路由与订阅。
 type Bus struct {
-	mu     sync.Mutex
-	chans  map[string]chan Message
-	closed bool
+	mu       sync.RWMutex
+	subs     map[string]chan Message
+	seq      atomic.Uint64
+	metrics  atomic.Uint64 // 已投递消息数
+	log      *slog.Logger
 }
 
-func NewBus() *Bus { return &Bus{chans: make(map[string]chan Message)} }
+// NewBus 创建总线。
+func NewBus(log *slog.Logger) *Bus {
+	return &Bus{subs: make(map[string]chan Message), log: log}
+}
 
-func (b *Bus) Register(name string, buf int) chan Message {
+// Subscribe 为智能体注册收件通道，容量固定避免阻塞发送者。
+func (b *Bus) Subscribe(agent string, cap int) (<-chan Message, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if ch, ok := b.chans[name]; ok {
-		return ch
+	if _, ok := b.subs[agent]; ok {
+		return nil, fmt.Errorf("agent %q already subscribed", agent)
 	}
-	ch := make(chan Message, buf)
-	b.chans[name] = ch
-	return ch
+	ch := make(chan Message, cap)
+	b.subs[agent] = ch
+	return ch, nil
 }
 
-func (b *Bus) Send(ctx context.Context, m Message) error {
-	b.mu.Lock()
-	ch, ok := b.chans[m.To]
-	closed := b.closed
-	b.mu.Unlock()
-	if closed {
-		return errors.New("bus closed")
-	}
+// Publish 将消息投递至目标智能体，非阻塞，队列满则丢弃并记录。
+func (b *Bus) Publish(ctx context.Context, m Message) error {
+	b.mu.RLock()
+	ch, ok := b.subs[m.To]
+	b.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("unknown agent %q", m.To)
 	}
+	m.Seq = b.seq.Add(1)
 	select {
 	case ch <- m:
-		return nil
+		b.metrics.Add(1)
 	case <-ctx.Done():
 		return ctx.Err()
+	default:
+		b.log.Warn("queue full, dropping message", "to", m.To, "seq", m.Seq)
 	}
+	return nil
 }
 
+// Close 关闭所有订阅通道，供给 goroutine 退出。
 func (b *Bus) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
-		return
-	}
-	b.closed = true
-	for _, ch := range b.chans {
+	for name, ch := range b.subs {
 		close(ch)
+		delete(b.subs, name)
 	}
 }
 
-// Agent 执行循环：从自身通道消费并按规则回复
-func Agent(ctx context.Context, b *Bus, name string, fn func(Message) (Message, bool), wg *sync.WaitGroup) {
-	defer wg.Done()
-	ch := b.Register(name, 8)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case m, ok := <-ch:
-			if !ok {
+// RunAgent 启动智能体循环，收到消息后回显给 coordinator，ctx 取消即退出。
+func RunAgent(ctx context.Context, b *Bus, name string, wg *sync.WaitGroup) error {
+	in, err := b.Subscribe(name, 8)
+	if err != nil {
+		return err
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
 				return
-			}
-			if reply, send := fn(m); send && reply.To != "" {
-				if err := b.Send(ctx, reply); err != nil {
-					fmt.Printf("[%s] send err: %v\n", name, err)
+			case m, ok := <-in:
+				if !ok {
+					return
 				}
+				b.log.Info("agent received", "agent", name, "from", m.From, "seq", m.Seq)
+				if m.From != "coordinator" {
+					continue
+				}
+				_ = b.Publish(ctx, Message{From: name, To: "coordinator", Payload: "ack:" + m.Payload})
 			}
 		}
-	}
+	}()
+	return nil
 }
 
 func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	bus := NewBus()
+	bus := NewBus(log)
+	defer bus.Close()
 	var wg sync.WaitGroup
-
-	wg.Add(2)
-	// 调度专家：收到任务后转给执行专家
-	go Agent(ctx, bus, "planner", func(m Message) (Message, bool) {
-		if m.Body == "done" {
-			return Message{}, false
+	coord, _ := bus.Subscribe("coordinator", 16)
+	for _, a := range []string{"planner", "coder", "reviewer"} {
+		if err := RunAgent(ctx, bus, a, &wg); err != nil {
+			log.Error("subscribe failed", "agent", a, "err", err)
+			os.Exit(1)
 		}
-		fmt.Printf("[planner] got %q from %s\n", m.Body, m.From)
-		return Message{From: "planner", To: "worker", Body: "work:" + m.Body}, true
-	}, &wg)
-	// 执行专家：完成后回报 planner
-	go Agent(ctx, bus, "worker", func(m Message) (Message, bool) {
-		fmt.Printf("[worker] got %q from %s\n", m.Body, m.From)
-		return Message{From: "worker", To: "planner", Body: "done"}, true
-	}, &wg)
-
-	bus.Register("planner", 8)
-	if err := bus.Send(ctx, Message{From: "user", To: "planner", Body: "analyze"}); err != nil {
-		fmt.Println("send error:", err)
 	}
-	time.AfterFunc(300*time.Millisecond, func() { bus.Close() })
+	for _, target := range []string{"planner", "coder", "reviewer"} {
+		if err := bus.Publish(ctx, Message{From: "coordinator", To: target, Payload: "task"}); err != nil {
+			log.Error("publish failed", "to", target, "err", err)
+		}
+	}
+	received := 0
+	for received < 3 {
+		select {
+		case m, ok := <-coord:
+			if !ok {
+				log.Warn("coordinator channel closed")
+				goto done
+			}
+			log.Info("coordinator got", "from", m.From, "payload", m.Payload)
+			received++
+		case <-ctx.Done():
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				log.Error("context error", "err", ctx.Err())
+			}
+			goto done
+		}
+	}
+done:
+	cancel()
 	wg.Wait()
-	fmt.Println("bus shut down cleanly")
+	log.Info("bus summary", "delivered", bus.metrics.Load())
 }
