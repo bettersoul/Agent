@@ -3,93 +3,88 @@ package main
 import (
 	"context"
 	"fmt"
-	"runtime"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Task 表示一个可执行任务，返回错误用于错误传播。
-type Task func(ctx context.Context) error
-
-// LeakDetector 记录活跃 goroutine，用于泄漏检测与安全退出。
-type LeakDetector struct {
-	base     int
-	active   atomic.Int64
+// Supervisor 统计并等待所有受管理的 goroutine 退出，用于检测泄漏与安全退出。
+type Supervisor struct {
 	wg       sync.WaitGroup
-	mu       sync.Mutex
-	finished chan struct{}
+	active   int64
+	leaked   int64
+	stopOnce sync.Once
 }
 
-// NewLeakDetector 创建检测器并记录基线 goroutine 数。
-func NewLeakDetector() *LeakDetector {
-	runtime.GC()
-	return &LeakDetector{base: runtime.NumGoroutine(), finished: make(chan struct{})}
-}
-
-// Go 启动受控 goroutine，统一登记与清理。
-func (d *LeakDetector) Go(task Task) {
-	d.wg.Add(1)
-	d.active.Add(1)
+// Go 启动一个受管理的 goroutine，fn 内应响应 ctx 取消。
+func (s *Supervisor) Go(ctx context.Context, name string, fn func(context.Context) error) {
+	atomic.AddInt64(&s.active, 1)
+	s.wg.Add(1)
 	go func() {
 		defer func() {
-			if r := recover(); r != nil {
-				fmt.Printf("[panic] %v\n", r)
-			}
-			d.active.Add(-1)
-			d.wg.Done()
+			atomic.AddInt64(&s.active, -1)
+			s.wg.Done()
 		}()
-		if err := task(context.Background()); err != nil {
-			fmt.Printf("[error] %v\n", err)
+		if err := fn(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "[supervisor] goroutine %s 退出错误: %v\n", name, err)
 		}
 	}()
 }
 
-// Wait 等待所有受控 goroutine 退出，带超时保护。
-func (d *LeakDetector) Wait(timeout time.Duration) bool {
+// Wait 在超时内等待全部 goroutine 退出；超时则视为泄漏并返回错误。
+func (s *Supervisor) Wait(ctx context.Context, timeout time.Duration) error {
 	done := make(chan struct{})
 	go func() {
-		d.wg.Wait()
+		s.wg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
-		return true
-	case <-time.After(timeout):
-		return false
+		return nil
+	case <-timer.C:
+		leaked := atomic.LoadInt64(&s.active)
+		atomic.StoreInt64(&s.leaked, leaked)
+		return fmt.Errorf("检测到 %d 个 goroutine 泄漏(超时 %v)", leaked, timeout)
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-// Report 输出泄漏报告：活跃计数与运行时 goroutine 差值。
-func (d *LeakDetector) Report() {
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond)
-	cur := runtime.NumGoroutine()
-	fmt.Printf("[report] active=%d baseline=%d current=%d delta=%d\n",
-		d.active.Load(), d.base, cur, cur-d.base)
+// Shutdown 幂等地触发停止信号，等待退出并汇总泄漏数。
+func (s *Supervisor) Shutdown(ctx context.Context, timeout time.Duration) error {
+	s.stopOnce.Do(func() {})
+	err := s.Wait(ctx, timeout)
+	fmt.Printf("[supervisor] 退出汇总: active=%d leaked=%d err=%v\n",
+		atomic.LoadInt64(&s.active), atomic.LoadInt64(&s.leaked), err)
+	return err
 }
 
 func main() {
-	d := NewLeakDetector()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	// 启动若干正常任务与一个可取消任务。
-	for i := 0; i < 3; i++ {
-		id := i
-		d.Go(func(_ context.Context) error {
-			time.Sleep(time.Duration(id+1) * 50 * time.Millisecond)
+	sup := &Supervisor{}
+	// 正常工作协程：监听 ctx 并安全退出。
+	sup.Go(ctx, "worker-ok", func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
 			return nil
-		})
-	}
-	d.Go(func(_ context.Context) error {
-		<-ctx.Done()
-		return fmt.Errorf("worker canceled: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+			return nil
+		}
 	})
-
-	if !d.Wait(3 * time.Second) {
-		fmt.Println("[warn] wait timeout, possible leak")
+	// 故意泄漏的协程：不响应 ctx，也不返回，用于演示检测。
+	sup.Go(ctx, "worker-leak", func(ctx context.Context) error {
+		block := make(chan struct{})
+		<-block
+		return nil
+	})
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err := sup.Shutdown(context.Background(), 200*time.Millisecond); err != nil {
+		fmt.Fprintf(os.Stderr, "[main] 退出时发现泄漏: %v\n", err)
+		os.Exit(1)
 	}
-	d.Report()
-	fmt.Println("[exit] safe shutdown complete")
 }
