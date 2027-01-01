@@ -2,124 +2,100 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
-// Segment 表示一个前缀 KV 缓存分段，key 为前缀区间，data 为压缩后的字节。
+// Segment 表示一个前缀 KV 缓存的连续分段
 type Segment struct {
-	Start, End uint64
-	Data       []byte
+	Start int    // 起始位置（前缀长度）
+	End   int    // 结束位置
+	Data  string // 分段内容
 }
 
-// Cache 维护按前缀区间有序的分段，支持压缩与相邻合并。
-type Cache struct {
-	segs    []Segment
-	merges  atomic.Int64
-	compres atomic.Int64
-	mu      chan struct{} // 使用单槽 channel 作为互斥，显式并发控制
+// Compactor 负责分段压缩与相邻合并
+type Compactor struct {
+	mu     sync.Mutex
+	segs   []Segment
+	merged int // 指标：合并次数
 }
 
-func NewCache() *Cache { return &Cache{mu: make(chan struct{}, 1)} }
-
-func (c *Cache) lock(ctx context.Context) error {
-	select {
-	case c.mu <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+// Compact 丢弃被后续分段完全覆盖的旧分段，并合并相邻分段
+func (c *Compactor) Compact() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.segs) < 2 {
+		return
 	}
-}
-func (c *Cache) unlock() { <-c.mu }
-
-func (c *Cache) Compress(ctx context.Context, s Segment) error {
-	if err := c.lock(ctx); err != nil {
-		return fmt.Errorf("lock: %w", err)
-	}
-	defer c.unlock()
-	if s.End < s.Start {
-		return errors.New("invalid segment range")
-	}
-	// 模拟压缩：截断零字节
-	out := make([]byte, 0, len(s.Data))
-	for _, b := range s.Data {
-		if b != 0 {
-			out = append(out, b)
+	out := []Segment{c.segs[0]}
+	for _, s := range c.segs[1:] {
+		last := &out[len(out)-1]
+		if s.Start <= last.End { // 覆盖或相邻，合并
+			if s.End > last.End {
+				last.Data += s.Data[len(last.Data)-(last.End-last.Start)-(s.Start-last.Start):]
+				last.End = s.End
+			}
+			c.merged++
+			continue
 		}
+		out = append(out, s)
 	}
-	s.Data = out
-	c.compressionAdd()
+	c.segs = out
+}
+
+// Snapshot 返回当前分段副本，供外部只读
+func (c *Compactor) Snapshot() []Segment {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]Segment(nil), c.segs...)
+}
+
+// Add 并发安全地追加一个分段
+func (c *Compactor) Add(s Segment) {
+	c.mu.Lock()
 	c.segs = append(c.segs, s)
-	return nil
-}
-
-func (c *Cache) compressionAdd() { c.compres.Add(1) }
-
-// Merge 合并所有可相邻的段（End+1 >= Start）。
-func (c *Cache) Merge(ctx context.Context, maxGap uint64) (int, error) {
-	if err := c.lock(ctx); err != nil {
-		return 0, fmt.Errorf("lock: %w", err)
-	}
-	defer c.unlock()
-	sortSegments(c.segs)
-	merged := c.segs[:0]
-	var count int
-	for _, s := range c.segs {
-		if len(merged) == 0 {
-			merged = append(merged, s)
-			continue
-		}
-		last := &merged[len(merged)-1]
-		if s.Start <= last.End+maxGap {
-			last.End = maxUint(last.End, s.End)
-			last.Data = append(last.Data, s.Data...)
-			count++
-			c.merges.Add(1)
-			continue
-		}
-		merged = append(merged, s)
-	}
-	c.segs = merged
-	return count, nil
-}
-
-func (c *Cache) Len() int { return len(c.segs) }
-
-func maxUint(a, b uint64) uint64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func sortSegments(s []Segment) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j-1].Start > s[j].Start; j-- {
-			s[j-1], s[j] = s[j], s[j-1]
-		}
-	}
+	c.mu.Unlock()
 }
 
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	c := NewCache()
-	segs := []Segment{
-		{Start: 0, End: 10, Data: []byte("ab\x00cd")},
-		{Start: 11, End: 20, Data: []byte("ef\x00gh")},
-		{Start: 100, End: 110, Data: []byte("ij")},
+
+	c := &Compactor{}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+
+	// 模拟并发写入分段
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				select {
+				case errCh <- ctx.Err():
+				default:
+				}
+				return
+			default:
+			}
+			c.Add(Segment{Start: i * 2, End: i*2 + 2, Data: fmt.Sprintf("kv%d", i)})
+		}(i)
 	}
+	wg.Wait()
+
+	select {
+	case err := <-errCh:
+		log.Printf("写入中断: %v", err)
+	default:
+	}
+
+	c.Compact()
+	segs := c.Snapshot()
+	log.Printf("压缩后分段数=%d 合并次数=%d", len(segs), c.merged)
 	for _, s := range segs {
-		if err := c.Compress(ctx, s); err != nil {
-			log.Printf("compress error: %v", err)
-		}
+		fmt.Printf("[%d,%d) %s\n", s.Start, s.End, s.Data)
 	}
-	n, err := c.Merge(ctx, 1)
-	if err != nil {
-		log.Fatalf("merge error: %v", err)
-	}
-	log.Printf("segments=%d merged=%d compressions=%d", c.Len(), n, c.compres.Load())
 }
